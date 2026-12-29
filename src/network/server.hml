@@ -230,163 +230,166 @@ export fn Server() {
             }
 
             print("Server listening on port " + port);
-            self._accept_task = spawn(accept_loop, self._ws_server, self._event_ch, self._stop_ch);
+            try {
+                self._accept_task = spawn(accept_loop, self._ws_server, self._event_ch, self._stop_ch);
 
-            self._listening = true;
-            let t = 0;
-            while (t < self._timers.length) {
-                self._start_timer(self._timers[t]);
-                t = t + 1;
-            }
-
-            if (self._on_ready != null) {
-                self._on_ready();
-            }
-
-            // Event loop - blocks here, dispatching events
-            while (!self._closed) {
-                let event = self._event_ch.recv();
-                if (event == null) {
-                    break;
+                self._listening = true;
+                let t = 0;
+                while (t < self._timers.length) {
+                    self._start_timer(self._timers[t]);
+                    t = t + 1;
                 }
 
-                if (event.type == "shutdown") {
-                    break;
+                if (self._on_ready != null) {
+                    self._on_ready();
                 }
 
-                if (event.type == "timer") {
-                    let timer = null;
-                    let i = 0;
-                    while (i < self._timers.length) {
-                        if (self._timers[i].id == event.timer_id) {
-                            timer = self._timers[i];
-                            break;
-                        }
-                        i = i + 1;
-                    }
-                    // A cancelled timer's last event can still be queued
-                    if (timer != null) {
-                        try {
-                            timer.callback(event.periods, self);
-                        } catch (e) {
-                            print("Error in timer handler: " + e);
-                            if (self._on_error != null) {
-                                self._on_error(e, null);
-                            }
-                        }
-                        timer.token_ch.send("token");
+                // Event loop - blocks here, dispatching events
+                while (!self._closed) {
+                    let event = self._event_ch.recv();
+                    if (event == null) {
+                        break;
                     }
 
-                } else if (event.type == "connect") {
-                    let conn_id = self._next_conn_id;
-                    self._next_conn_id = self._next_conn_id + 1;
-
-                    let close_ch = channel(1);
-                    let connection = Connection(event.ws_conn, self, close_ch);
-                    self._connections.push(connection);
-
-                    let recv_task = spawn(connection_recv_loop, event.ws_conn, conn_id, self._event_ch, close_ch);
-                    self._conn_map.push({ id: conn_id, conn: connection, task: recv_task });
-
-                    if (self._on_connect != null) {
-                        try {
-                            self._on_connect(connection);
-                        } catch (e) {
-                            print("Error in connect handler: " + e);
-                            if (self._on_error != null) {
-                                self._on_error(e, connection);
-                            }
-                        }
+                    if (event.type == "shutdown") {
+                        break;
                     }
 
-                } else if (event.type == "data") {
-                    let connection = null;
-                    let i = 0;
-                    while (i < self._conn_map.length) {
-                        if (self._conn_map[i].id == event.conn_id) {
-                            connection = self._conn_map[i].conn;
-                            break;
-                        }
-                        i = i + 1;
-                    }
-                    if (connection != null) {
-                        let packets = parse_packets(event.binary);
-                        let j = 0;
-                        while (j < packets.length && !self._closed) {
-                            if (self._on_packet != null) {
-                                try {
-                                    self._on_packet(connection, packets[j]);
-                                } catch (e) {
-                                    print("Error in packet handler: " + e);
-                                    if (self._on_error != null) {
-                                        self._on_error(e, connection);
-                                    }
-                                }
-                            }
-                            j = j + 1;
-                        }
-                    }
-
-                } else if (event.type == "text") {
-                    // Text frames aren't part of the protocol; report them like gn.js
-                    let err = "Received non-binary data: " + event.data;
-                    print(err);
-                    let connection = null;
-                    let i = 0;
-                    while (i < self._conn_map.length) {
-                        if (self._conn_map[i].id == event.conn_id) {
-                            connection = self._conn_map[i].conn;
-                            break;
-                        }
-                        i = i + 1;
-                    }
-                    if (self._on_error != null) {
-                        self._on_error(err, connection);
-                    }
-
-                } else if (event.type == "disconnect") {
-                    let connection = null;
-                    let recv_task = null;
-                    let i = 0;
-                    while (i < self._conn_map.length) {
-                        if (self._conn_map[i].id == event.conn_id) {
-                            connection = self._conn_map[i].conn;
-                            recv_task = self._conn_map[i].task;
-                            self._conn_map.remove(i);
-                            break;
-                        }
-                        i = i + 1;
-                    }
-                    // connection_recv_loop posts "disconnect" as its final act, so joining here
-                    // completes promptly and avoids leaking exited tasks across the lobby's life.
-                    if (recv_task != null) {
-                        try { join(recv_task); } catch (e) { }
-                    }
-                    if (connection != null) {
-                        i = 0;
-                        while (i < self._connections.length) {
-                            if (self._connections[i] == connection) {
-                                self._connections.remove(i);
+                    if (event.type == "timer") {
+                        let timer = null;
+                        let i = 0;
+                        while (i < self._timers.length) {
+                            if (self._timers[i].id == event.timer_id) {
+                                timer = self._timers[i];
                                 break;
                             }
                             i = i + 1;
                         }
-                        connection.code = 1000;
-                        connection.message = "closed";
-                        if (self._on_disconnect != null) {
+                        // A cancelled timer's last event can still be queued
+                        if (timer != null) {
                             try {
-                                self._on_disconnect(connection);
+                                timer.callback(event.periods, self);
                             } catch (e) {
-                                print("Error in disconnect handler: " + e);
+                                print("Error in timer handler: " + e);
+                                if (self._on_error != null) {
+                                    self._on_error(e, null);
+                                }
+                            }
+                            timer.token_ch.send("token");
+                        }
+
+                    } else if (event.type == "connect") {
+                        let conn_id = self._next_conn_id;
+                        self._next_conn_id = self._next_conn_id + 1;
+
+                        let close_ch = channel(1);
+                        let connection = Connection(event.ws_conn, self, close_ch);
+                        self._connections.push(connection);
+
+                        let recv_task = spawn(connection_recv_loop, event.ws_conn, conn_id, self._event_ch, close_ch);
+                        self._conn_map.push({ id: conn_id, conn: connection, task: recv_task });
+
+                        if (self._on_connect != null) {
+                            try {
+                                self._on_connect(connection);
+                            } catch (e) {
+                                print("Error in connect handler: " + e);
                                 if (self._on_error != null) {
                                     self._on_error(e, connection);
                                 }
                             }
                         }
+
+                    } else if (event.type == "data") {
+                        let connection = null;
+                        let i = 0;
+                        while (i < self._conn_map.length) {
+                            if (self._conn_map[i].id == event.conn_id) {
+                                connection = self._conn_map[i].conn;
+                                break;
+                            }
+                            i = i + 1;
+                        }
+                        if (connection != null) {
+                            let packets = parse_packets(event.binary);
+                            let j = 0;
+                            while (j < packets.length && !self._closed) {
+                                if (self._on_packet != null) {
+                                    try {
+                                        self._on_packet(connection, packets[j]);
+                                    } catch (e) {
+                                        print("Error in packet handler: " + e);
+                                        if (self._on_error != null) {
+                                            self._on_error(e, connection);
+                                        }
+                                    }
+                                }
+                                j = j + 1;
+                            }
+                        }
+
+                    } else if (event.type == "text") {
+                        // Text frames aren't part of the protocol; report them like gn.js
+                        let err = "Received non-binary data: " + event.data;
+                        print(err);
+                        let connection = null;
+                        let i = 0;
+                        while (i < self._conn_map.length) {
+                            if (self._conn_map[i].id == event.conn_id) {
+                                connection = self._conn_map[i].conn;
+                                break;
+                            }
+                            i = i + 1;
+                        }
+                        if (self._on_error != null) {
+                            self._on_error(err, connection);
+                        }
+
+                    } else if (event.type == "disconnect") {
+                        let connection = null;
+                        let recv_task = null;
+                        let i = 0;
+                        while (i < self._conn_map.length) {
+                            if (self._conn_map[i].id == event.conn_id) {
+                                connection = self._conn_map[i].conn;
+                                recv_task = self._conn_map[i].task;
+                                self._conn_map.remove(i);
+                                break;
+                            }
+                            i = i + 1;
+                        }
+                        // connection_recv_loop posts "disconnect" as its final act, so joining here
+                        // completes promptly and avoids leaking exited tasks across the lobby's life.
+                        if (recv_task != null) {
+                            try { join(recv_task); } catch (e) { }
+                        }
+                        if (connection != null) {
+                            i = 0;
+                            while (i < self._connections.length) {
+                                if (self._connections[i] == connection) {
+                                    self._connections.remove(i);
+                                    break;
+                                }
+                                i = i + 1;
+                            }
+                            connection.code = 1000;
+                            connection.message = "closed";
+                            if (self._on_disconnect != null) {
+                                try {
+                                    self._on_disconnect(connection);
+                                } catch (e) {
+                                    print("Error in disconnect handler: " + e);
+                                    if (self._on_error != null) {
+                                        self._on_error(e, connection);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
+            } finally {
+                self._shutdown();
             }
-            self._shutdown();
         },
 
         broadcast: fn(packet, exclude?: null) {

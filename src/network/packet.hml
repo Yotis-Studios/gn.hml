@@ -107,7 +107,11 @@ export fn Packet(net_id) {
                 throw "gn: packet payload too large for u16 size field (" + payload_size + " bytes, max 65535)";
             }
 
-            if (self.net_id < 0 || self.net_id > 65535) {
+            let nt = typeid(self.net_id);
+            let is_num = nt == TYPEID_I8 || nt == TYPEID_I16 || nt == TYPEID_I32 || nt == TYPEID_I64
+                || nt == TYPEID_U8 || nt == TYPEID_U16 || nt == TYPEID_U32 || nt == TYPEID_U64
+                || nt == TYPEID_F32 || nt == TYPEID_F64;
+            if (!is_num || self.net_id != self.net_id || self.net_id < 0 || self.net_id > 65535 || integer(self.net_id) != self.net_id) {
                 throw "gn: net_id " + self.net_id + " out of range for u16 (0-65535)";
             }
 
@@ -130,13 +134,13 @@ export fn Packet(net_id) {
 }
 
 // Split one WebSocket message into packets (PROTOCOL.md section 2).
-// Stops at a zero size or a size running past the end of the message.
+// Stops at an undersized frame (< 2 bytes for netId) or a size running past the end.
 export fn parse_packets(data) {
     let packets = [];
     let offset = 0;
     while (offset + 2 <= data.length) {
         let size = data.read_u16_le(offset);
-        if (size == 0 || offset + 2 + size > data.length) {
+        if (size < 2 || offset + 2 + size > data.length) {
             break;
         }
         let packet = Packet(0);

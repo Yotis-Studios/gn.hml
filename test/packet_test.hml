@@ -1,7 +1,7 @@
 // Tests for packet.hml - packet serialization
 // Run with: hemlock test/packet_test.hml
 
-import { Packet } from "../src/network/packet.hml";
+import { Packet, parse_packets } from "../src/network/packet.hml";
 
 let tests_passed = 0;
 let tests_failed = 0;
@@ -298,6 +298,20 @@ test("u32 max and s32 min still build", fn() {
 test("net_id above u16 max throws", fn() {
     let p = Packet(70000);
     assert(throws(fn() { p.build(); }), "should throw, not wrap");
+});
+
+test("non-numeric and fractional net_id throws", fn() {
+    assert(throws(fn() { Packet(null).build(); }), "null net_id should throw");
+    assert(throws(fn() { Packet("1").build(); }), "string net_id should throw");
+    assert(throws(fn() { Packet(1.5).build(); }), "fractional net_id should throw");
+});
+
+test("parse_packets stops on 1-byte frame size instead of emitting Packet(0)", fn() {
+    let raw = buffer(3);
+    raw.write_u16_le(0, 1);
+    raw.write_u8(2, 99);
+    let pkts = parse_packets(raw);
+    assert(pkts.length == 0, "size < 2 frame must not emit a bogus Packet(0), got " + pkts.length);
 });
 
 // ===== Summary =====

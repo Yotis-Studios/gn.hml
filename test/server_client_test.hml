@@ -486,6 +486,56 @@ test("server.close() inside callback with queued traffic does not deadlock", fn(
     }
 });
 
+test("Server.listen() cleans up when on(ready) throws", fn() {
+    let port = next_port();
+    let server = Server();
+    server.every(50, fn(n, srv) {});
+    server.on("ready", fn() {
+        throw "ready boom";
+    });
+    let threw = false;
+    try {
+        server.listen(port);
+    } catch (e) {
+        threw = true;
+    }
+    assert(threw, "listen() should propagate ready error");
+    assert(server._closed, "server should have run _shutdown() in finally");
+    // Re-binding the same port succeeds immediately because _ws_server was closed
+    let server2 = Server();
+    spawn(run_server, server2, port);
+    sleep(0.3);
+    server2.close();
+});
+
+test("Client.connect() twice disconnects old connection cleanly and send() on closed client is quiet", fn() {
+    let port = next_port();
+    let server = Server();
+    server.on("packet", fn(conn, pkt) {
+        conn.send(pkt);
+    });
+    spawn(run_server, server, port);
+    sleep(0.3);
+
+    let c = Client();
+    try {
+        c.connect("127.0.0.1", port);
+        // Second connect() must cleanly tear down the first connection before opening the new one
+        c.connect("127.0.0.1", port);
+        let p = Packet(7);
+        p.add(42);
+        c.send(p);
+        let echo = c.recv_packet();
+        assert(echo != null && echo.get(0) == 42, "reconnected client should receive echo");
+        c.disconnect();
+        // Sending after disconnect must not throw
+        c.send(p);
+    } finally {
+        c.disconnect();
+        server.close();
+    }
+});
+
 // ===== Summary =====
 print("");
 print("========================================");
