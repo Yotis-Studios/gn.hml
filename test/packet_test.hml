@@ -206,6 +206,101 @@ test("undersized data ignored", fn() {
     assert(p.data.length == 0, "Should have no data from undersized buffer");
 });
 
+test("oversized payload throws", fn() {
+    // 17 strings x ~4KB each = ~69KB payload, over the u16 size field max
+    let big = "";
+    let i = 0;
+    while (i < 256) {
+        big = big + "0123456789abcdef";
+        i = i + 1;
+    }
+    let p = Packet(1);
+    i = 0;
+    while (i < 17) {
+        p.add(big);
+        i = i + 1;
+    }
+    let threw = false;
+    try {
+        p.build();
+    } catch (e) {
+        threw = true;
+    }
+    assert(threw, "payload > 65535 bytes should throw, not corrupt framing");
+});
+
+// ===== Load robustness =====
+print("load robustness:");
+
+fn load_bytes(arr) {
+    let b = buffer(arr.length);
+    let i = 0;
+    while (i < arr.length) { b[i] = arr[i]; i = i + 1; }
+    let p = Packet(0);
+    p.load(b);
+    return p;
+}
+
+test("undefined in the middle does not truncate the packet", fn() {
+    let p = Packet(1);
+    p.add([1, null, 2, "x"]);
+    let b = p.build();
+    let q = Packet(0);
+    q.load(b.slice(2, b.length));
+    assert(q.data.length == 4, "expected 4 values, got " + q.data.length);
+    assert(q.get(0) == 1 && q.get(1) == null && q.get(2) == 2 && q.get(3) == "x");
+});
+
+test("truncated data keeps values before it and does not throw", fn() {
+    let q = load_bytes([1, 0, 0, 7, 1, 5]);
+    assert(q.net_id == 1);
+    assert(q.data.length == 1 && q.get(0) == 7);
+});
+
+test("string with length past the end does not throw", fn() {
+    let q = load_bytes([1, 0, 9, 255, 255, 97]);
+    assert(q.data.length == 0);
+});
+
+test("f16 followed by more data parses", fn() {
+    let q = load_bytes([1, 0, 6, 0, 60, 0, 7]);
+    assert(q.data.length == 2 && q.get(0) == 1.0 && q.get(1) == 7);
+});
+
+// ===== Range checks (match gn.js, where Buffer throws RangeError) =====
+print("range checks:");
+
+fn throws(f) {
+    try { f(); } catch (e) { return true; }
+    return false;
+}
+
+test("integer above u32 max throws", fn() {
+    let p = Packet(1);
+    p.add(4294967296);
+    assert(throws(fn() { p.build(); }), "should throw, not wrap to 0");
+});
+
+test("integer below s32 min throws", fn() {
+    let p = Packet(1);
+    p.add(-2147483649);
+    assert(throws(fn() { p.build(); }), "should throw, not wrap");
+});
+
+test("u32 max and s32 min still build", fn() {
+    let p = Packet(1);
+    p.add([4294967295, -2147483648]);
+    let q = Packet(0);
+    let b = p.build();
+    q.load(b.slice(2, b.length));
+    assert(q.get(0) == 4294967295 && q.get(1) == -2147483648);
+});
+
+test("net_id above u16 max throws", fn() {
+    let p = Packet(70000);
+    assert(throws(fn() { p.build(); }), "should throw, not wrap");
+});
+
 // ===== Summary =====
 print("");
 print("========================================");

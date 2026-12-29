@@ -1,7 +1,7 @@
 // packet.hml - Binary packet serialization for the gn.hml protocol
 // Hemlock port of gn.js Packet.js
 
-import { create_buffer_from_data, parse_data_from_buffer } from "../util/gm_convert.hml";
+import { create_buffer_from_data, parse_data_from_buffer, determine_type, data_size, write_data_to_buffer } from "../util/gm_convert.hml";
 
 // Create a new Packet with the given network ID
 // Packet format: [2-byte size (LE)][2-byte netId (LE)][typed data elements...]
@@ -10,22 +10,57 @@ export fn Packet(net_id) {
         net_id: net_id,
         data: [],
 
+        // A BOOLEAN CANNOT REACH THE SERIALISER. determine_type lists TYPEID_BOOL with the
+        // integer types -- the intent was clearly to support it -- and then immediately does
+        // `if (data >= 0)`, which is a numeric comparison on a bool and throws "Binary operation
+        // requires numeric operands". So the encoder tried to support booleans and broke on them
+        // one line later.
+        //
+        // Normalising here rather than in determine_type fixes the writer too: write_u8 would
+        // have had the same problem with a bool once the type was decided.
+        //
+        // 1/0 is what the wire has always carried. The GameMaker client sends its own booleans
+        // this way and reads them back as truthy numbers, so nothing downstream changes.
+        //
+        // Found by pointing the real client at a real server: every settings packet before the
+        // first boolean went out fine, so this presented as a connection that opened and
+        // immediately closed rather than as a serialisation fault.
+        normalize_value: fn(v) {
+            if (typeof(v) == "bool") {
+                if (v) { return 1; }
+                return 0;
+            }
+            return v;
+        },
+
         // Push data to the packet (single value or array)
         add: fn(data) {
             let t = typeof(data);
             if (t == "array") {
                 let i = 0;
                 while (i < data.length) {
-                    self.data.push(data[i]);
+                    self.data.push(self.normalize_value(data[i]));
                     i = i + 1;
                 }
             } else {
-                self.data.push(data);
+                self.data.push(self.normalize_value(data));
             }
         },
 
-        // Access data at index i
+        // Access data at index i.
+        //
+        // OUT OF RANGE RETURNS NULL rather than throwing, which is what every caller was written
+        // against: this is a port of gn.js, where `data[i]` past the end is undefined.
+        //
+        // Packets are genuinely shorter than their handlers expect, and legitimately so. The
+        // GameMaker client drops trailing values it has nothing to say about -- a player who has
+        // never customised sends PLAYER_CUSTOM with four values instead of five -- so a handler
+        // reading get(4) threw "Array index 4 out of bounds" on a perfectly ordinary packet from
+        // a brand new player.
         get: fn(i) {
+            if (i < 0 || i >= self.data.length) {
+                return null;
+            }
             return self.data[i];
         },
 
@@ -36,14 +71,14 @@ export fn Packet(net_id) {
                 return;
             }
             // Read netId as LE u16
-            self.net_id = data[0] | (data[1] << 8);
+            self.net_id = data.read_u16_le(0);
 
             if (data.length > 2) {
                 let i = 2;
                 while (i < data.length) {
                     let parse = parse_data_from_buffer(data, i);
-                    if (parse.size == 0 && parse.data == null) {
-                        break;
+                    if (parse.size < 0) {
+                        break; // malformed or truncated, stop parsing
                     }
                     self.data.push(parse.data);
                     i = i + parse.size + 1; // +1 for type byte
@@ -54,46 +89,60 @@ export fn Packet(net_id) {
         // Serialize the packet into a buffer ready to send
         // Returns: buffer with [size(2)][netId(2)][data...]
         build: fn() {
-            // First pass: build all data buffers and calculate total size
-            let data_bufs = [];
+            // First pass: determine types and calculate total size
+            let len = self.data.length;
+            let types = [];
+            types.reserve(len);
             let total_data_size = 0;
             let i = 0;
-            while (i < self.data.length) {
-                let dbuf = create_buffer_from_data(self.data[i]);
-                data_bufs.push(dbuf);
-                total_data_size = total_data_size + dbuf.length;
+            while (i < len) {
+                let tid = determine_type(self.data[i]);
+                types.push(tid);
+                total_data_size = total_data_size + data_size(tid, self.data[i]);
                 i = i + 1;
             }
 
             let payload_size = 2 + total_data_size; // 2 for netId
-            let total_size = 2 + payload_size; // 2 for size header
+            if (payload_size > 65535) {
+                throw "gn: packet payload too large for u16 size field (" + payload_size + " bytes, max 65535)";
+            }
 
-            let result = buffer(total_size);
+            if (self.net_id < 0 || self.net_id > 65535) {
+                throw "gn: net_id " + self.net_id + " out of range for u16 (0-65535)";
+            }
 
-            // Write size as LE u16 (payload size, excluding the size field itself)
-            result[0] = payload_size & 0xFF;
-            result[1] = (payload_size >> 8) & 0xFF;
+            // Single allocation, single pass write
+            let result = buffer(2 + payload_size);
+            result.write_u16_le(0, payload_size);
+            result.write_u16_le(2, self.net_id);
 
-            // Write netId as LE u16
-            let nid = self.net_id;
-            result[2] = nid & 0xFF;
-            result[3] = (nid >> 8) & 0xFF;
-
-            // Copy data buffers
+            // Write all data elements directly into result buffer
             let offset = 4;
             i = 0;
-            while (i < data_bufs.length) {
-                let dbuf = data_bufs[i];
-                let j = 0;
-                while (j < dbuf.length) {
-                    result[offset] = dbuf[j];
-                    offset = offset + 1;
-                    j = j + 1;
-                }
+            while (i < len) {
+                offset = offset + write_data_to_buffer(result, offset, types[i], self.data[i]);
                 i = i + 1;
             }
 
             return result;
         },
     };
+}
+
+// Split one WebSocket message into packets (PROTOCOL.md section 2).
+// Stops at a zero size or a size running past the end of the message.
+export fn parse_packets(data) {
+    let packets = [];
+    let offset = 0;
+    while (offset + 2 <= data.length) {
+        let size = data.read_u16_le(offset);
+        if (size == 0 || offset + 2 + size > data.length) {
+            break;
+        }
+        let packet = Packet(0);
+        packet.load(data.slice(offset + 2, offset + 2 + size));
+        packets.push(packet);
+        offset = offset + 2 + size;
+    }
+    return packets;
 }

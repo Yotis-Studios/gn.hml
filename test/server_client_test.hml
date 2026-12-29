@@ -186,6 +186,306 @@ test("large netId", fn() {
     }
 });
 
+test("recv_packet returns every packet in a multi-packet message", fn() {
+    let port = next_port();
+    let server = Server();
+    server.on("packet", fn(conn, packet) {
+        let a = Packet(1);
+        a.add(10);
+        let b = Packet(2);
+        b.add(20);
+        let ba = a.build();
+        let bb = b.build();
+        let both = buffer(ba.length + bb.length);
+        let i = 0;
+        while (i < ba.length) { both[i] = ba[i]; i = i + 1; }
+        let j = 0;
+        while (j < bb.length) { both[i + j] = bb[j]; j = j + 1; }
+        conn.send(both);
+    });
+    spawn(run_server, server, port);
+    sleep(0.5);
+
+    let client = Client();
+    try {
+        client.connect("127.0.0.1", port);
+        client.send(Packet(9));
+
+        let p1 = client.recv_packet();
+        let p2 = client.recv_packet();
+        assert(p1 != null && p1.net_id == 1 && p1.get(0) == 10, "first packet");
+        assert(p2 != null && p2.net_id == 2 && p2.get(0) == 20, "second packet should not be dropped");
+    } finally {
+        client.disconnect();
+        sleep(0.3);
+        server.close();
+        sleep(0.3);
+    }
+});
+
+test("close() from the spawning task stops the server", fn() {
+    let port = next_port();
+    let server = Server();
+    server.on("packet", fn(conn, packet) {
+        conn.send(packet);
+    });
+    let task = spawn(run_server, server, port);
+    sleep(0.5);
+
+    server.close();
+    join(task); // listen() must have returned
+
+    let client = Client();
+    client.connect("127.0.0.1", port);
+    assert(!client.is_connected(), "server should no longer accept connections");
+    server.close(); // second close is a no-op
+});
+
+test("close() from inside a callback stops the server", fn() {
+    let port = next_port();
+    let server = Server();
+    server.on("packet", fn(conn, packet) {
+        conn.send(packet);
+        conn.server.close();
+    });
+    let task = spawn(run_server, server, port);
+    sleep(0.5);
+
+    let client = Client();
+    try {
+        client.connect("127.0.0.1", port);
+        client.send(Packet(1));
+        assert(client.recv_packet() != null, "should get echo before close");
+        join(task);
+    } finally {
+        client.disconnect();
+    }
+});
+
+test("text message is reported as an error", fn() {
+    let port = next_port();
+    let server = Server();
+    server.on("error", fn(err, conn) {
+        // reply so the client can observe that the error fired with a connection
+        let p = Packet(77);
+        p.add(err);
+        conn.send(p);
+    });
+    spawn(run_server, server, port);
+    sleep(0.5);
+
+    let client = Client();
+    try {
+        client.connect("127.0.0.1", port);
+        client._ws.send_text("hello");
+        let reply = client.recv_packet();
+        assert(reply != null && reply.net_id == 77, "error handler should fire");
+        assert(reply.get(0) == "Received non-binary data: hello", "got: " + reply.get(0));
+    } finally {
+        client.disconnect();
+        sleep(0.3);
+        server.close();
+    }
+});
+
+test("a send to a kicked connection is quiet, and an error handler cannot recurse", fn() {
+    // A server that kicks a connection usually still holds it until the disconnect event comes
+    // round, and sends to it meanwhile: a broadcast, a timer's snapshot, a host switch. Each
+    // such send threw "Cannot send on closed WebSocket" into on("error"), and a handler that
+    // answers by sending on that connection (shikikan's sends a PLAYER_KICK) threw again from
+    // inside its own catch: about 3,900 levels deep the C stack ran out and the whole server
+    // died with a segfault, every other client with it. The handlers count on the listening
+    // server itself (conn.server): spawn gives each closure its own copy of what it captures.
+    let port = next_port();
+    let server = Server();
+    server.seen_errors = 0;
+    server.seen_disconnects = 0;
+    server.on("packet", fn(conn, packet) {
+        let what = packet.get(0);
+        if (what == 1) {
+            conn.kick();
+            conn.send(packet);
+            conn.send(packet);
+        } else if (what == 2) {
+            let p = Packet(2);
+            p.add(conn.server.seen_errors);
+            p.add(conn.server.seen_disconnects);
+            conn.send(p);
+        }
+    });
+    server.on("error", fn(err, conn) {
+        if (conn != null) {
+            conn.server.seen_errors = conn.server.seen_errors + 1;
+            let kick = Packet(99);
+            kick.add("An error occurred sending data.");
+            conn.send(kick);
+        }
+    });
+    server.on("disconnect", fn(conn) {
+        conn.server.seen_disconnects = conn.server.seen_disconnects + 1;
+    });
+    spawn(run_server, server, port);
+    sleep(0.5);
+
+    let a = Client();
+    a.connect("127.0.0.1", port);
+    let kick_me = Packet(1);
+    kick_me.add(1);
+    a.send(kick_me);
+    sleep(0.5);
+    a.disconnect();
+    sleep(0.3);
+
+    let b = Client();
+    try {
+        b.connect("127.0.0.1", port);
+        let ask = Packet(1);
+        ask.add(2);
+        b.send(ask);
+        let counts = b.recv_packet();
+        assert(counts != null, "the server should still answer after the kick");
+        assert(counts.get(0) == 0, "a send to a kicked connection should not be an error, got " + counts.get(0));
+        assert(counts.get(1) == 1, "the kicked connection's disconnect should be reported, got " + counts.get(1));
+    } finally {
+        b.disconnect();
+        sleep(0.3);
+        server.close();
+    }
+});
+
+test("an error handler that resends a failing send is told once", fn() {
+    // The other half of the guard: a send that throws on an open connection (here a value
+    // send_binary refuses), answered by a handler that tries the same send again.
+    let port = next_port();
+    let server = Server();
+    server.seen_errors = 0;
+    server.on("packet", fn(conn, packet) {
+        if (packet.get(0) == 1) {
+            conn.send("not a buffer");
+            let p = Packet(2);
+            p.add(conn.server.seen_errors);
+            conn.send(p);
+        }
+    });
+    server.on("error", fn(err, conn) {
+        conn.server.seen_errors = conn.server.seen_errors + 1;
+        conn.send("not a buffer");
+    });
+    spawn(run_server, server, port);
+    sleep(0.5);
+
+    let a = Client();
+    try {
+        a.connect("127.0.0.1", port);
+        let p = Packet(1);
+        p.add(1);
+        a.send(p);
+        let counts = a.recv_packet();
+        assert(counts != null, "the server should answer after the failed send");
+        assert(counts.get(0) == 1, "the handler should be told once, got " + counts.get(0));
+    } finally {
+        a.disconnect();
+        sleep(0.3);
+        server.close();
+    }
+});
+
+test("disconnected recv tasks are joined and removed from _conn_map", fn() {
+    let port = next_port();
+    let server = Server();
+    server.on("packet", fn(conn, packet) {
+        let reply = Packet(2);
+        reply.add(conn.server._conn_map.length);
+        reply.add(conn.server._connections.length);
+        conn.send(reply);
+    });
+    spawn(run_server, server, port);
+    sleep(0.3);
+
+    try {
+        let k = 0;
+        while (k < 10) {
+            let c = Client();
+            c.connect("127.0.0.1", port);
+            c.disconnect();
+            k = k + 1;
+        }
+        sleep(0.3);
+
+        let probe = Client();
+        try {
+            probe.connect("127.0.0.1", port);
+            let ask = Packet(1);
+            ask.add(1);
+            probe.send(ask);
+            let reply = probe.recv_packet();
+            assert(reply != null, "probe should receive reply");
+            assert(reply.get(0) == 1, "_conn_map should hold only active connection, got " + reply.get(0));
+            assert(reply.get(1) == 1, "_connections should hold only active connection, got " + reply.get(1));
+        } finally {
+            probe.disconnect();
+        }
+    } finally {
+        server.close();
+    }
+});
+
+test("Client.disconnect() does not deadlock when _event_ch is full", fn() {
+    let port = next_port();
+    let server = Server();
+    server.on("connect", fn(conn) {
+        let k = 0;
+        while (k < 300) {
+            let p = Packet(1);
+            p.add(k);
+            conn.send(p);
+            k = k + 1;
+        }
+    });
+    spawn(run_server, server, port);
+    sleep(0.3);
+
+    let c = Client();
+    try {
+        c.connect("127.0.0.1", port);
+        // Let the client's 256-slot _event_ch fill completely without reading it
+        sleep(0.3);
+        c.disconnect();
+        // Repeat disconnect is a no-op
+        c.disconnect();
+        assert(!c.is_connected(), "client should report disconnected");
+    } finally {
+        server.close();
+        // Repeat close is a no-op
+        server.close();
+    }
+});
+
+test("server.close() inside callback with queued traffic does not deadlock", fn() {
+    let port = next_port();
+    let server = Server();
+    server.on("packet", fn(conn, packet) {
+        conn.server.close();
+    });
+    spawn(run_server, server, port);
+    sleep(0.3);
+
+    let c = Client();
+    try {
+        c.connect("127.0.0.1", port);
+        let k = 0;
+        while (k < 300) {
+            let p = Packet(1);
+            p.add(k);
+            try { c.send(p); } catch (e) { break; }
+            k = k + 1;
+        }
+    } finally {
+        c.disconnect();
+        server.close();
+    }
+});
+
 // ===== Summary =====
 print("");
 print("========================================");
