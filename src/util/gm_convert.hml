@@ -26,7 +26,11 @@ let size_map = [1, 2, 4, 1, 2, 4, 2, 4, 8, 0, 0, 0];
 export fn determine_type(data) {
     let t = typeid(data);
 
-    if (t == TYPEID_I32 || t == TYPEID_I64 || t == TYPEID_U8 || t == TYPEID_U16 || t == TYPEID_U32 || t == TYPEID_U64 || t == TYPEID_I8 || t == TYPEID_I16 || t == TYPEID_BOOL) {
+    if (t == TYPEID_BOOL) {
+        return TYPE_U8;
+    }
+
+    if (t == TYPEID_I32 || t == TYPEID_I64 || t == TYPEID_U8 || t == TYPEID_U16 || t == TYPEID_U32 || t == TYPEID_U64 || t == TYPEID_I8 || t == TYPEID_I16) {
         // Integer types
         if (data >= 0) {
             if (data < 256) {
@@ -90,6 +94,9 @@ fn write_f64(buf, offset, data) {
 // Returns: buffer containing [type_byte, ...data_bytes]
 export fn create_buffer_from_data(data) {
     let type_id = determine_type(data);
+    if (typeid(data) == TYPEID_BOOL) {
+        if (data) { data = 1; } else { data = 0; }
+    }
     check_int_range(type_id, data);
 
     if (type_id == TYPE_U8) {
@@ -181,6 +188,9 @@ export fn data_size(type_id, data) {
 // Write a typed data element directly into buf at the given offset
 // Returns: number of bytes written
 export fn write_data_to_buffer(buf, offset, type_id, data) {
+    if (typeid(data) == TYPEID_BOOL) {
+        if (data) { data = 1; } else { data = 0; }
+    }
     check_int_range(type_id, data);
     buf.write_u8(offset, type_id);
     offset = offset + 1;

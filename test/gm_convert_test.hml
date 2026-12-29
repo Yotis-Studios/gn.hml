@@ -246,6 +246,15 @@ test("max-size buffer ok", fn() {
     assert(result.data.length == 255);
 });
 
+test("bool determine_type and roundtrip directly via gm_convert", fn() {
+    assert(determine_type(true) == 0, "true should be TYPE_U8 (0)");
+    assert(determine_type(false) == 0, "false should be TYPE_U8 (0)");
+    let bt = create_buffer_from_data(true);
+    let bf = create_buffer_from_data(false);
+    assert(parse_data_from_buffer(bt, 0).data == 1, "true should encode as 1");
+    assert(parse_data_from_buffer(bf, 0).data == 0, "false should encode as 0");
+});
+
 // ===== Summary =====
 print("");
 print("========================================");

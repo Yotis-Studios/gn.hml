@@ -68,6 +68,9 @@ export fn Client() {
 
         // Connect to a server (non-blocking)
         connect: fn(address, port) {
+            if (self._connected || self._recv_task != null) {
+                self.disconnect();
+            }
             let url = "ws://" + address + ":" + port;
             try {
                 self._ws = WebSocket(url);
@@ -155,12 +158,19 @@ export fn Client() {
                 print("Cannot send packet, WebSocket is null");
                 return;
             }
-            if (!self._connected) {
+            if (self._closing || !self._connected || self._ws.closed) {
                 print("Cannot send packet, not connected");
                 return;
             }
-            let data = packet.build();
-            self._ws.send_binary(data);
+            try {
+                let data = packet.build();
+                self._ws.send_binary(data);
+            } catch (e) {
+                print("Client send error: " + e);
+                if (self._on_error != null) {
+                    self._on_error(e);
+                }
+            }
         },
 
         disconnect: fn() {
