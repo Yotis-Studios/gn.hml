@@ -36,7 +36,10 @@ async fn connection_recv_loop(ws_conn, conn_id, event_ch, close_ch) {
             }
         }
     } catch (e) {
-        // Connection was closed, exit gracefully
+        // Connection or event channel was closed, exit gracefully
+    }
+    if (!ws_conn.closed) {
+        try { ws_conn.close(); } catch (e) { }
     }
     try {
         event_ch.send({ type: "disconnect", conn_id: conn_id });
@@ -45,8 +48,8 @@ async fn connection_recv_loop(ws_conn, conn_id, event_ch, close_ch) {
     }
 }
 
-// Accept loop - pushes new connections onto shared channel
-// Uses a stop channel to know when to exit before ws_server.close()
+// Accept loop - pushes new connections onto shared channel.
+// _shutdown() signals stop_ch and joins this task before closing ws_server.
 async fn accept_loop(ws_server, event_ch, stop_ch) {
     while (true) {
         // Check if we should stop (non-blocking via select with 0 timeout)
@@ -55,16 +58,20 @@ async fn accept_loop(ws_server, event_ch, stop_ch) {
             break;
         }
         try {
-            let ws_conn = ws_server.accept(500);
+            let ws_conn = ws_server.accept(100);
             if (ws_conn != null) {
-                event_ch.send({ type: "connect", ws_conn: ws_conn });
+                try {
+                    event_ch.send({ type: "connect", ws_conn: ws_conn });
+                } catch (e) {
+                    // Server is shutting down and closed event_ch
+                    try { ws_conn.close(); } catch (e2) { }
+                    break;
+                }
             }
         } catch (e) {
             break; // Server was closed
         }
     }
-    // Signal that we've stopped
-    stop_ch.send("stopped");
 }
 
 // Timer task - posts "timer" events for one every() registration
@@ -117,7 +124,7 @@ export fn Server() {
     return {
         _connections: [],
         _conn_map: [],
-        _recv_tasks: [],
+        _accept_task: null,
         _ws_server: null,
         _port: null,
         _closed: false,
@@ -223,7 +230,7 @@ export fn Server() {
             }
 
             print("Server listening on port " + port);
-            spawn(accept_loop, self._ws_server, self._event_ch, self._stop_ch);
+            self._accept_task = spawn(accept_loop, self._ws_server, self._event_ch, self._stop_ch);
 
             self._listening = true;
             let t = 0;
@@ -277,10 +284,9 @@ export fn Server() {
                     let close_ch = channel(1);
                     let connection = Connection(event.ws_conn, self, close_ch);
                     self._connections.push(connection);
-                    self._conn_map.push({ id: conn_id, conn: connection });
 
                     let recv_task = spawn(connection_recv_loop, event.ws_conn, conn_id, self._event_ch, close_ch);
-                    self._recv_tasks.push(recv_task);
+                    self._conn_map.push({ id: conn_id, conn: connection, task: recv_task });
 
                     if (self._on_connect != null) {
                         try {
@@ -306,7 +312,7 @@ export fn Server() {
                     if (connection != null) {
                         let packets = parse_packets(event.binary);
                         let j = 0;
-                        while (j < packets.length) {
+                        while (j < packets.length && !self._closed) {
                             if (self._on_packet != null) {
                                 try {
                                     self._on_packet(connection, packets[j]);
@@ -340,14 +346,21 @@ export fn Server() {
 
                 } else if (event.type == "disconnect") {
                     let connection = null;
+                    let recv_task = null;
                     let i = 0;
                     while (i < self._conn_map.length) {
                         if (self._conn_map[i].id == event.conn_id) {
                             connection = self._conn_map[i].conn;
+                            recv_task = self._conn_map[i].task;
                             self._conn_map.remove(i);
                             break;
                         }
                         i = i + 1;
+                    }
+                    // connection_recv_loop posts "disconnect" as its final act, so joining here
+                    // completes promptly and avoids leaking exited tasks across the lobby's life.
+                    if (recv_task != null) {
+                        try { join(recv_task); } catch (e) { }
                     }
                     if (connection != null) {
                         i = 0;
@@ -396,28 +409,54 @@ export fn Server() {
         // spawned listen()) and from inside a callback; repeat calls are no-ops.
         // From another task it blocks until the listening task has shut down.
         close: fn() {
-            self._event_ch.send({ type: "shutdown" });
-            // The copy running listen() owns the socket; waiting for itself
-            // from inside a callback would deadlock
-            if (self._ws_server == null) {
-                select([self._done_ch], 5000);
+            // The copy running listen() owns the socket: break the loop directly
+            // without sending to _event_ch (which could be full of queued packets)
+            // and without waiting on _done_ch (which would deadlock itself).
+            if (self._ws_server != null) {
+                self._closed = true;
+                return;
             }
+            try {
+                self._event_ch.send({ type: "shutdown" });
+            } catch (e) {
+                // Already closed
+            }
+            select([self._done_ch], 5000);
         },
 
         // Runs on the listening task once the event loop exits
         _shutdown: fn() {
             self._closed = true;
             self._listening = false;
-            // Stop the timers and wait for them, draining their pending
-            // events so none is left blocked posting to the event channel
+            // Signal timers, accept_loop, and active connections to stop first.
             let t = 0;
             while (t < self._timers.length) {
                 if (self._timers[t].task != null) {
-                    self._timers[t].stop_ch.send("stop");
+                    try { self._timers[t].stop_ch.send("stop"); } catch (e) { }
                 }
                 t = t + 1;
             }
-            while (select([self._event_ch], 0) != null) { }
+            if (self._stop_ch != null) {
+                try { self._stop_ch.send("stop"); } catch (e) { }
+            }
+            let i = 0;
+            while (i < self._conn_map.length) {
+                self._conn_map[i].conn.kick();
+                i = i + 1;
+            }
+            // Close _event_ch so any task blocked in event_ch.send() wakes up
+            // immediately instead of deadlocking join() below, then drain buffered
+            // events and close any accepted sockets that never entered _conn_map.
+            try { self._event_ch.close(); } catch (e) { }
+            while (true) {
+                let ev = self._event_ch.recv();
+                if (ev == null) { break; }
+                if (ev.type == "connect" && ev.ws_conn != null) {
+                    try { ev.ws_conn.close(); } catch (e) { }
+                }
+            }
+            // Join all background tasks before closing _ws_server so nothing is
+            // still touching the underlying C handles when they are freed.
             t = 0;
             while (t < self._timers.length) {
                 if (self._timers[t].task != null) {
@@ -426,28 +465,20 @@ export fn Server() {
                 }
                 t = t + 1;
             }
-            // Kick all client connections (sets ws_conn.closed = true)
-            let i = 0;
-            while (i < self._connections.length) {
-                self._connections[i].kick();
-                i = i + 1;
+            if (self._accept_task != null) {
+                try { join(self._accept_task); } catch (e) { }
+                self._accept_task = null;
             }
-            // Wait for all recv loop tasks to finish before destroying
-            // the server. Recv loops check ws_conn.closed and exit, but
-            // we must join them so they are no longer touching the
-            // underlying C connection/server memory when we free it.
             i = 0;
-            while (i < self._recv_tasks.length) {
-                try { join(self._recv_tasks[i]); } catch (e) { }
+            while (i < self._conn_map.length) {
+                if (self._conn_map[i].task != null) {
+                    try { join(self._conn_map[i].task); } catch (e) { }
+                    self._conn_map[i].task = null;
+                }
                 i = i + 1;
             }
-            self._recv_tasks = [];
-            // Signal accept loop to stop and wait for it
-            self._stop_ch.send("stop");
-            // Wait for accept loop to acknowledge (up to 2s)
-            select([self._stop_ch], 2000);
-            // Now safe to close the ws server - all tasks that touched
-            // ws_conn handles have been joined, so no use-after-free.
+            self._conn_map = [];
+            self._connections = [];
             self._ws_server.close();
             print("Server on port " + self._port + " closed");
             self._done_ch.close();

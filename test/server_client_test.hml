@@ -390,6 +390,102 @@ test("an error handler that resends a failing send is told once", fn() {
     }
 });
 
+test("disconnected recv tasks are joined and removed from _conn_map", fn() {
+    let port = next_port();
+    let server = Server();
+    server.on("packet", fn(conn, packet) {
+        let reply = Packet(2);
+        reply.add(conn.server._conn_map.length);
+        reply.add(conn.server._connections.length);
+        conn.send(reply);
+    });
+    spawn(run_server, server, port);
+    sleep(0.3);
+
+    try {
+        let k = 0;
+        while (k < 10) {
+            let c = Client();
+            c.connect("127.0.0.1", port);
+            c.disconnect();
+            k = k + 1;
+        }
+        sleep(0.3);
+
+        let probe = Client();
+        try {
+            probe.connect("127.0.0.1", port);
+            let ask = Packet(1);
+            ask.add(1);
+            probe.send(ask);
+            let reply = probe.recv_packet();
+            assert(reply != null, "probe should receive reply");
+            assert(reply.get(0) == 1, "_conn_map should hold only active connection, got " + reply.get(0));
+            assert(reply.get(1) == 1, "_connections should hold only active connection, got " + reply.get(1));
+        } finally {
+            probe.disconnect();
+        }
+    } finally {
+        server.close();
+    }
+});
+
+test("Client.disconnect() does not deadlock when _event_ch is full", fn() {
+    let port = next_port();
+    let server = Server();
+    server.on("connect", fn(conn) {
+        let k = 0;
+        while (k < 300) {
+            let p = Packet(1);
+            p.add(k);
+            conn.send(p);
+            k = k + 1;
+        }
+    });
+    spawn(run_server, server, port);
+    sleep(0.3);
+
+    let c = Client();
+    try {
+        c.connect("127.0.0.1", port);
+        // Let the client's 256-slot _event_ch fill completely without reading it
+        sleep(0.3);
+        c.disconnect();
+        // Repeat disconnect is a no-op
+        c.disconnect();
+        assert(!c.is_connected(), "client should report disconnected");
+    } finally {
+        server.close();
+        // Repeat close is a no-op
+        server.close();
+    }
+});
+
+test("server.close() inside callback with queued traffic does not deadlock", fn() {
+    let port = next_port();
+    let server = Server();
+    server.on("packet", fn(conn, packet) {
+        conn.server.close();
+    });
+    spawn(run_server, server, port);
+    sleep(0.3);
+
+    let c = Client();
+    try {
+        c.connect("127.0.0.1", port);
+        let k = 0;
+        while (k < 300) {
+            let p = Packet(1);
+            p.add(k);
+            try { c.send(p); } catch (e) { break; }
+            k = k + 1;
+        }
+    } finally {
+        c.disconnect();
+        server.close();
+    }
+});
+
 // ===== Summary =====
 print("");
 print("========================================");

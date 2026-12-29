@@ -8,10 +8,15 @@
 import { WebSocket } from "@stdlib/websocket";
 import { parse_packets } from "./packet.hml";
 
-// Background recv loop - pushes events to channel
-async fn recv_loop(ws, event_ch) {
+// Background recv loop - pushes events to channel. It owns the socket:
+// disconnect() asks it to close through close_ch, and it closes between reads.
+async fn recv_loop(ws, event_ch, close_ch) {
     try {
         while (!ws.closed) {
+            if (select([close_ch], 0) != null) {
+                ws.close();
+                break;
+            }
             let msg = ws.recv(100);
             if (msg == null) {
                 if (ws.closed) {
@@ -27,9 +32,16 @@ async fn recv_loop(ws, event_ch) {
             }
         }
     } catch (e) {
-        // Connection was closed, exit gracefully
+        // Connection or event channel was closed, exit gracefully
     }
-    event_ch.send({ type: "disconnect" });
+    if (!ws.closed) {
+        try { ws.close(); } catch (e) { }
+    }
+    try {
+        event_ch.send({ type: "disconnect" });
+    } catch (e) {
+        // Channel may be closed
+    }
 }
 
 // Create a new Client
@@ -37,7 +49,9 @@ export fn Client() {
     return {
         _ws: null,
         _connected: false,
+        _closing: false,
         _event_ch: null,
+        _close_ch: null,
         _recv_task: null,
         _pending: [],
         _on_connect: null,
@@ -58,8 +72,11 @@ export fn Client() {
             try {
                 self._ws = WebSocket(url);
                 self._connected = true;
+                self._closing = false;
+                self._pending = [];
                 self._event_ch = channel(256);
-                self._recv_task = spawn(recv_loop, self._ws, self._event_ch);
+                self._close_ch = channel(1);
+                self._recv_task = spawn(recv_loop, self._ws, self._event_ch, self._close_ch);
                 if (self._on_connect != null) {
                     self._on_connect();
                 }
@@ -147,19 +164,23 @@ export fn Client() {
         },
 
         disconnect: fn() {
+            if (self._closing) {
+                return;
+            }
+            self._closing = true;
             self._connected = false;
-            // Signal the recv loop to stop by marking the ws as closed,
-            // then join the task so it is no longer touching the
-            // underlying C connection memory before we free it.
-            if (self._ws != null) {
-                self._ws.close();
+            // Signal the recv loop to close the socket on its own thread, then
+            // close _event_ch so a recv loop blocked on a full channel wakes up
+            // immediately instead of deadlocking join().
+            if (self._close_ch != null) {
+                try { self._close_ch.send("close"); } catch (e) { }
+            }
+            if (self._event_ch != null) {
+                try { self._event_ch.close(); } catch (e) { }
             }
             if (self._recv_task != null) {
                 try { join(self._recv_task); } catch (e) { }
                 self._recv_task = null;
-            }
-            if (self._event_ch != null) {
-                self._event_ch.send({ type: "disconnect" });
             }
         },
 
