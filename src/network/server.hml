@@ -158,8 +158,12 @@ export fn Server() {
         // server in another task cannot add timers to a running loop.
         // Returns an id for cancel().
         every: fn(ms, callback) {
-            if (ms <= 0) {
-                throw "every(): ms must be positive, got " + ms;
+            let t = typeof(ms);
+            let is_num = t == "i8" || t == "i16" || t == "i32" || t == "i64" ||
+                         t == "u8" || t == "u16" || t == "u32" || t == "u64" ||
+                         t == "f32" || t == "f64";
+            if (!is_num || !(ms > 0) || (ms - ms) != 0) {
+                throw "every(): ms must be a positive finite number, got " + ms;
             }
             let timer = {
                 id: self._next_timer_id,
@@ -311,20 +315,30 @@ export fn Server() {
                             i = i + 1;
                         }
                         if (connection != null) {
-                            let packets = parse_packets(event.binary);
-                            let j = 0;
-                            while (j < packets.length && !self._closed) {
-                                if (self._on_packet != null) {
-                                    try {
-                                        self._on_packet(connection, packets[j]);
-                                    } catch (e) {
-                                        print("Error in packet handler: " + e);
-                                        if (self._on_error != null) {
-                                            self._on_error(e, connection);
+                            let packets = null;
+                            try {
+                                packets = parse_packets(event.binary);
+                            } catch (e) {
+                                print("Error parsing packets: " + e);
+                                if (self._on_error != null) {
+                                    self._on_error(e, connection);
+                                }
+                            }
+                            if (packets != null) {
+                                let j = 0;
+                                while (j < packets.length && !self._closed) {
+                                    if (self._on_packet != null) {
+                                        try {
+                                            self._on_packet(connection, packets[j]);
+                                        } catch (e) {
+                                            print("Error in packet handler: " + e);
+                                            if (self._on_error != null) {
+                                                self._on_error(e, connection);
+                                            }
                                         }
                                     }
+                                    j = j + 1;
                                 }
-                                j = j + 1;
                             }
                         }
 
@@ -394,7 +408,7 @@ export fn Server() {
 
         broadcast: fn(packet, exclude?: null) {
             let data = null;
-            if (typeof(packet) == "object" && packet.build != null) {
+            if (typeof(packet) == "object" && typeof(packet?.build) == "function") {
                 data = packet.build();
             } else {
                 data = packet;
