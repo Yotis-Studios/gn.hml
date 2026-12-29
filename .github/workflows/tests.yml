@@ -60,6 +60,15 @@ jobs:
     - name: Run integration tests - server/client
       run: timeout 60 hemlock test/server_client_test.hml
 
+    - name: Run integration tests - server advanced
+      run: timeout 60 hemlock test/server_advanced_test.hml
+
+    - name: Run integration tests - network types
+      run: timeout 60 hemlock test/network_types_test.hml
+
+    - name: Run integration tests - timers
+      run: timeout 60 hemlock test/timer_test.hml
+
     - name: Run example - echo
       run: timeout 20 hemlock example/echo.hml
 
