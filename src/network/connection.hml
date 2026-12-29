@@ -28,7 +28,7 @@ export fn Connection(ws, server, close_ch?: null) {
                 return false;
             }
             let data = null;
-            if (typeof(packet) == "object" && packet.build != null) {
+            if (typeof(packet) == "object" && typeof(packet?.build) == "function") {
                 data = packet.build();
             } else {
                 data = packet;

@@ -5,6 +5,7 @@ import { Server } from "../src/network/server.hml";
 import { Client } from "../src/network/client.hml";
 import { Packet } from "../src/network/packet.hml";
 import { sleep } from "@stdlib/time";
+import { INF, NAN } from "@stdlib/math";
 
 let tests_passed = 0;
 let tests_failed = 0;
@@ -532,6 +533,100 @@ test("Client.connect() twice disconnects old connection cleanly and send() on cl
         c.send(p);
     } finally {
         c.disconnect();
+        server.close();
+    }
+});
+
+test("Server.every() rejects NaN, Infinity, non-positive, and non-numeric intervals", fn() {
+    let server = Server();
+    let bad = [0, -10, NAN, INF, -INF, "100", null, {}];
+    let i = 0;
+    while (i < bad.length) {
+        let threw = false;
+        try {
+            server.every(bad[i], fn(n, srv) {});
+        } catch (e) {
+            threw = true;
+        }
+        assert(threw, "every() should reject invalid interval at index " + i);
+        i = i + 1;
+    }
+    // Positive finite numbers still work
+    let id = server.every(25, fn(n, srv) {});
+    assert(id != null, "valid positive interval should register");
+    server.cancel(id);
+});
+
+test("conn.send() and server.broadcast() with plain object route error instead of throwing", fn() {
+    let port = next_port();
+    let server = Server();
+    server.seen_errors = 0;
+    server.on("packet", fn(conn, pkt) {
+        if (pkt.get(0) == 1) {
+            let ok = conn.send({ plain: true });
+            assert(!ok, "conn.send(plain object) should return false");
+            conn.server.broadcast({ plain: true });
+            let reply = Packet(2);
+            reply.add(conn.server.seen_errors);
+            conn.send(reply);
+        }
+    });
+    server.on("error", fn(err, conn) {
+        conn.server.seen_errors = conn.server.seen_errors + 1;
+    });
+    spawn(run_server, server, port);
+    sleep(0.3);
+
+    let c = Client();
+    try {
+        c.connect("127.0.0.1", port);
+        let req = Packet(1);
+        req.add(1);
+        c.send(req);
+        let reply = c.recv_packet();
+        assert(reply != null, "server should stay alive and reply");
+        assert(reply.get(0) == 2, "expected 2 routed send errors, got " + reply.get(0));
+    } finally {
+        c.disconnect();
+        sleep(0.3);
+        server.close();
+    }
+});
+
+test("Server.listen() survives truncated and malformed binary frames", fn() {
+    let port = next_port();
+    let server = Server();
+    server.on("packet", fn(conn, pkt) {
+        conn.send(pkt);
+    });
+    spawn(run_server, server, port);
+    sleep(0.3);
+
+    let c = Client();
+    try {
+        c.connect("127.0.0.1", port);
+        // 1-byte truncated frame (less than 2-byte net_id header)
+        let short_buf = buffer(1);
+        short_buf[0] = 0x42;
+        c._ws.send_binary(short_buf);
+        // Frame with unknown type tag
+        let bad_tag = buffer(4);
+        bad_tag[0] = 0x01;
+        bad_tag[1] = 0x00;
+        bad_tag[2] = 0xfe;
+        bad_tag[3] = 0x00;
+        c._ws.send_binary(bad_tag);
+        sleep(0.2);
+
+        // Subsequent valid packet must still echo cleanly
+        let ok = Packet(5);
+        ok.add(123);
+        c.send(ok);
+        let reply = c.recv_packet();
+        assert(reply != null && reply.net_id == 5 && reply.get(0) == 123, "server should still echo after bad frames");
+    } finally {
+        c.disconnect();
+        sleep(0.3);
         server.close();
     }
 });

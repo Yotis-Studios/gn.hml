@@ -103,13 +103,23 @@ export fn Client() {
                     break;
                 }
                 if (event.type == "data") {
-                    let packets = parse_packets(event.binary);
-                    let i = 0;
-                    while (i < packets.length) {
-                        if (self._on_packet != null) {
-                            self._on_packet(packets[i]);
+                    let packets = null;
+                    try {
+                        packets = parse_packets(event.binary);
+                    } catch (e) {
+                        print("Error parsing packets: " + e);
+                        if (self._on_error != null) {
+                            self._on_error(e);
                         }
-                        i = i + 1;
+                    }
+                    if (packets != null) {
+                        let i = 0;
+                        while (i < packets.length) {
+                            if (self._on_packet != null) {
+                                self._on_packet(packets[i]);
+                            }
+                            i = i + 1;
+                        }
                     }
                 } else if (event.type == "disconnect") {
                     self._connected = false;
